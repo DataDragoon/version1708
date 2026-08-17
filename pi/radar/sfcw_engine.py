@@ -368,7 +368,11 @@ class SFCWEngine:
 
         params_key = (start, stop, step)
         if self._qt_params == params_key and self._qt_profiles_rx is not None:
+            print(f"  → Quick-tune profiles already cached (reusing)")
             return
+
+        print(f"  → Generating quick-tune profiles...")
+        t_qt_start = time.perf_counter()
 
         num_steps = int((stop - start) / step) + 1
         freqs = np.linspace(start, stop, num_steps).astype(np.int64)
@@ -390,35 +394,76 @@ class SFCWEngine:
         self._qt_profiles_rx = qt_rx
         self._qt_profiles_tx = qt_tx
         self._qt_params = params_key
-        print(f"[sfcw] Generated {num_steps} quick_tune profiles")
+
+        t_qt_total = time.perf_counter() - t_qt_start
+        print(f"     Generated {num_steps} quick-tune profiles")
+        print(f"     Time: {t_qt_total*1e3:7.2f} ms ({t_qt_total/num_steps*1e3:5.2f} ms/profile avg)")
 
     def _configure_hardware(self):
+        print("\n[HARDWARE CONFIG] Configuring bladeRF...")
+        t_config_start = time.perf_counter()
+
+        t0 = time.perf_counter()
         self.driver.tx_gain = self.tx1_gain
         self.driver.rx_gain = self.rx1_gain
         self.driver.tx2_gain = self.tx2_gain
         self.driver.rx2_gain = self.rx2_gain
+        t_gains = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
         self.driver.sample_rate = 10_000_000
         self.driver.bandwidth = 8_000_000
+        t_sampling = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
         self.driver.set_waveform('cw', offset=100_000, amplitude=0.9)
+        t_waveform = time.perf_counter() - t0
+
         if self._use_quick_tune:
             self._generate_quick_tune_profiles()
+
+        t0 = time.perf_counter()
         self.driver._configure_channels_dual()
         self.driver.set_tuning_mode_fpga()
         self._fpga_tuning = True
+        t_channels = time.perf_counter() - t0
+
+        t_config_total = time.perf_counter() - t_config_start
+        print(f"  → Set TX/RX gains (TX1={self.tx1_gain}, RX1={self.rx1_gain}, TX2={self.tx2_gain}, RX2={self.rx2_gain})")
+        print(f"     Time: {t_gains*1e6:7.1f} µs")
+        print(f"  → Set sample rate (10 MHz) & bandwidth (8 MHz)")
+        print(f"     Time: {t_sampling*1e6:7.1f} µs")
+        print(f"  → Generate TX waveform (CW @ 100 kHz, amp=0.9)")
+        print(f"     Time: {t_waveform*1e6:7.1f} µs")
+        print(f"  → Configure dual-channel mode & FPGA tuning mode")
+        print(f"     Time: {t_channels*1e6:7.1f} µs")
+        print(f"  → Total config time: {t_config_total*1e3:7.2f} ms")
 
     def _start_tx_rx(self):
+        print("\n[START STREAMING] Starting TX/RX streams...")
+        t_stream_start = time.perf_counter()
+
+        t0 = time.perf_counter()
         self._rx_cond = threading.Condition()
         self._rx_latest = None
         self._rx_seq = 0
+        t_init = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
         n = 4096
         t = np.arange(n, dtype=np.float64) / self.driver.sample_rate
         self._ref_tone = np.exp(-1j * 2 * np.pi * self.driver.cw_offset * t)
         self._ref_tone_scaled = self._ref_tone / 2047.0
+        t_ref_tone = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
         self.driver.start_tx_dual()
         self.driver.start_rx_dual(self._rx_capture, num_samples=n)
         time.sleep(0.05)
+        t_start_streams = time.perf_counter() - t0
 
         # Apply gains AFTER modules are enabled (enable_module resets gain state)
+        t0 = time.perf_counter()
         dev_ptr = self.driver.device.dev[0]
         libbladeRF.bladerf_set_gain_mode(dev_ptr, bladerf.CHANNEL_RX(0), libbladeRF.BLADERF_GAIN_MGC)
         libbladeRF.bladerf_set_gain_mode(dev_ptr, bladerf.CHANNEL_RX(1), libbladeRF.BLADERF_GAIN_MGC)
@@ -426,6 +471,18 @@ class SFCWEngine:
         libbladeRF.bladerf_set_gain(dev_ptr, bladerf.CHANNEL_RX(1), int(self.rx2_gain))
         libbladeRF.bladerf_set_gain(dev_ptr, bladerf.CHANNEL_TX(0), int(self.tx1_gain))
         libbladeRF.bladerf_set_gain(dev_ptr, bladerf.CHANNEL_TX(1), int(self.tx2_gain))
+        t_apply_gains = time.perf_counter() - t0
+
+        t_stream_total = time.perf_counter() - t_stream_start
+        print(f"  → Initialize RX condition variable & sequence counter")
+        print(f"     Time: {t_init*1e6:7.1f} µs")
+        print(f"  → Generate reference tone (100 kHz, {n} samples)")
+        print(f"     Time: {t_ref_tone*1e6:7.1f} µs")
+        print(f"  → Start TX/RX dual-channel streaming + 50ms settle")
+        print(f"     Time: {t_start_streams*1e3:7.2f} ms")
+        print(f"  → Apply gains after module enable (MGC mode)")
+        print(f"     Time: {t_apply_gains*1e6:7.1f} µs")
+        print(f"  → Total streaming start time: {t_stream_total*1e3:7.2f} ms")
 
     def _apply_gains(self):
         dev_ptr = self.driver.device.dev[0]
@@ -450,17 +507,26 @@ class SFCWEngine:
             self._rx_cond.notify_all()
 
     def _perform_sweep(self):
+        t_sweep_start = time.perf_counter()
+        print("\n" + "="*80)
+        print("[SWEEP START] Performing SFCW frequency sweep")
+        print("="*80)
+
+        t0 = time.perf_counter()
         with self._lock:
             start = self.start_freq
             stop = self.stop_freq
             step = self.step_size
             settle = self.settle_time
             num_buffers = self.num_buffers
+        t_lock = time.perf_counter() - t0
 
+        t0 = time.perf_counter()
         num_steps = int((stop - start) / step) + 1
         freqs = np.linspace(start, stop, num_steps).astype(np.int64)
         h_signal = np.zeros(num_steps, dtype=np.complex128)
         h_reference = np.zeros(num_steps, dtype=np.complex128)
+        t_init = time.perf_counter() - t0
 
         dev_ptr = self.driver.device.dev[0]
         tx_ch = bladerf.CHANNEL_TX(0)
@@ -471,28 +537,54 @@ class SFCWEngine:
                   and len(self._qt_profiles_rx) == num_steps)
         settle_count = 10 if use_qt else 2
 
+        print(f"\n[INIT] Sweep initialization")
+        print(f"  → Lock parameters & allocate arrays")
+        print(f"     Time: {(t_lock + t_init)*1e6:8.1f} µs")
+        print(f"  → Frequency range: {start/1e9:.2f} - {stop/1e9:.2f} GHz")
+        print(f"  → Steps: {num_steps}, Step size: {step/1e6:.1f} MHz")
+        print(f"  → Quick-tune: {'ENABLED' if use_qt else 'DISABLED'}, Settle buffers: {settle_count}")
+        print(f"  → Buffers per step: {num_buffers}")
+
         dropped_steps = 0
 
+        # Per-step timing accumulators
+        t_retune_total = 0
+        t_settle_total = 0
+        t_capture_total = 0
+        t_demod_total = 0
+        t_callback_total = 0
+
+        print(f"\n[FREQUENCY STEPS] Sweeping {num_steps} frequencies...")
         for i in range(num_steps):
             if self._stop_event.is_set():
                 return None
 
+            t_step = time.perf_counter()
             f = int(freqs[i])
+
+            # 1. Retune TX/RX PLLs
+            t0 = time.perf_counter()
             if use_qt:
                 libbladeRF.bladerf_schedule_retune(dev_ptr, rx_ch, 0, f, self._qt_profiles_rx[i])
                 libbladeRF.bladerf_schedule_retune(dev_ptr, tx_ch, 0, f, self._qt_profiles_tx[i])
             else:
                 libbladeRF.bladerf_set_frequency(dev_ptr, tx_ch, f)
                 libbladeRF.bladerf_set_frequency(dev_ptr, rx_ch, f)
+            t_retune = time.perf_counter() - t0
+            t_retune_total += t_retune
 
-            # Wait for PLL settle after retune
+            # 2. Wait for PLL settle after retune
+            t0 = time.perf_counter()
             with self._rx_cond:
                 target_seq = self._rx_seq + settle_count
                 while self._rx_seq < target_seq:
                     if not self._rx_cond.wait(timeout=1.0):
                         break
+            t_settle = time.perf_counter() - t0
+            t_settle_total += t_settle
 
-            # Capture num_buffers fresh samples, each waiting for a new seq tick
+            # 3. Capture num_buffers fresh samples
+            t0 = time.perf_counter()
             rx1_bufs = []
             rx2_bufs = []
             with self._rx_cond:
@@ -507,10 +599,13 @@ class SFCWEngine:
                         rx1_bufs.append(self._rx_latest[0])
                         rx2_bufs.append(self._rx_latest[1])
                         last_seq = self._rx_seq
+            t_capture = time.perf_counter() - t0
+            t_capture_total += t_capture
 
+            # 4. IQ demodulation (deinterleave + complex conversion + correlation)
+            t0 = time.perf_counter()
             captured = len(rx1_bufs)
             if captured > 0:
-                # Batch deinterleave + complex conversion + ref_tone correlation
                 sig_arr = np.array(rx1_bufs, dtype=np.float64)
                 ref_arr = np.array(rx2_bufs, dtype=np.float64)
                 sig_cplx = (sig_arr[:, 0::2] + 1j * sig_arr[:, 1::2]) * self._ref_tone_scaled
@@ -519,7 +614,11 @@ class SFCWEngine:
                 h_reference[i] = ref_cplx.mean()
             else:
                 dropped_steps += 1
+            t_demod = time.perf_counter() - t0
+            t_demod_total += t_demod
 
+            # 5. Progress callback (every 10 steps)
+            t0 = time.perf_counter()
             if self._callback and i % 10 == 0:
                 self._callback({
                     'type': 'progress',
@@ -527,24 +626,66 @@ class SFCWEngine:
                     'total': num_steps,
                     'freq_mhz': freqs[i] / 1e6,
                 })
+            t_callback = time.perf_counter() - t0
+            t_callback_total += t_callback
+
+            # Print timing for first step, last step, and every 50 steps
+            if i == 0 or i == num_steps - 1 or i % 50 == 0:
+                t_step_total = time.perf_counter() - t_step
+                print(f"  [Step {i:3d}] {f/1e6:7.1f} MHz → "
+                      f"Retune:{t_retune*1e6:6.1f}µs | "
+                      f"Settle:{t_settle*1e6:6.1f}µs | "
+                      f"Capture:{t_capture*1e6:6.1f}µs | "
+                      f"Demod:{t_demod*1e6:5.1f}µs | "
+                      f"Total:{t_step_total*1e6:7.1f}µs")
+
+        print(f"\n[STEP TIMING SUMMARY]")
+        print(f"  → Total retune time:    {t_retune_total*1e6:10.1f} µs  ({t_retune_total/num_steps*1e6:6.2f} µs/step avg)")
+        print(f"  → Total settle time:    {t_settle_total*1e6:10.1f} µs  ({t_settle_total/num_steps*1e6:6.2f} µs/step avg)")
+        print(f"  → Total capture time:   {t_capture_total*1e6:10.1f} µs  ({t_capture_total/num_steps*1e6:6.2f} µs/step avg)")
+        print(f"  → Total demod time:     {t_demod_total*1e6:10.1f} µs  ({t_demod_total/num_steps*1e6:6.2f} µs/step avg)")
+        if t_callback_total > 0:
+            print(f"  → Total callback time:  {t_callback_total*1e6:10.1f} µs")
 
         if dropped_steps > 0:
-            print(f"[sfcw] WARNING: {dropped_steps}/{num_steps} steps had incomplete captures")
+            print(f"\n[WARNING] {dropped_steps}/{num_steps} steps had incomplete captures")
 
         # Phase-reference division: cancels TX and RX PLL phase offsets
+        print(f"\n[POST-PROCESSING] Processing captured data...")
+        t0 = time.perf_counter()
         ref_mag = np.abs(h_reference)
         valid = ref_mag > 1e-10
         h_cal = np.zeros(num_steps, dtype=np.complex128)
         h_cal[valid] = h_signal[valid] / h_reference[valid]
+        t_phase_cal = time.perf_counter() - t0
+        print(f"  1. Phase calibration (h_signal / h_reference)")
+        print(f"     Time: {t_phase_cal*1e6:8.1f} µs")
 
         # Background subtraction: removes TX->RX coupling and static clutter
+        t0 = time.perf_counter()
         if self._capture_background:
             self._background = h_cal.copy()
             self._capture_background = False
+        t_bg = time.perf_counter() - t0
+        if self._capture_background or self._background is not None:
+            print(f"  2. Background {'capture' if self._capture_background else 'ready'}")
+            print(f"     Time: {t_bg*1e6:8.1f} µs")
 
         self._last_h_cal = h_cal.copy()
 
-        return self._process_h_cal(h_cal)
+        t0 = time.perf_counter()
+        result = self._process_h_cal(h_cal)
+        t_process = time.perf_counter() - t0
+        print(f"  3. Range profile processing (windowing + IFFT)")
+        print(f"     Time: {t_process*1e6:8.1f} µs")
+
+        t_sweep_total = time.perf_counter() - t_sweep_start
+        print(f"\n[SWEEP COMPLETE]")
+        print(f"  → Total sweep time: {t_sweep_total*1e3:8.2f} ms")
+        print(f"  → Time per step:    {t_sweep_total/num_steps*1e6:8.2f} µs")
+        print("="*80 + "\n")
+
+        return result
 
     def _perform_sweep_raw(self):
         """Like _perform_sweep but returns raw h_cal array for averaging."""
@@ -627,25 +768,40 @@ class SFCWEngine:
         stop = self.stop_freq
         step = self.step_size
 
+        # Background subtraction
+        t0 = time.perf_counter()
         if self._background is not None and len(self._background) == num_steps:
             if self._bg_subtract_mode == 'magnitude':
                 mag_diff = np.abs(h_cal) - np.abs(self._background)
                 h_cal = mag_diff * np.exp(1j * np.angle(h_cal))
             else:
                 h_cal = h_cal - self._background
+        t_bg_subtract = time.perf_counter() - t0
 
+        # Phase unwrapping and coherence analysis
+        t0 = time.perf_counter()
         phase_raw = np.angle(h_cal)
         phase_unwrapped = np.unwrap(phase_raw)
         coeffs = np.polyfit(np.arange(num_steps), phase_unwrapped, 1)
         residuals = phase_unwrapped - np.polyval(coeffs, np.arange(num_steps))
         phase_std = float(np.std(residuals))
+        t_phase_unwrap = time.perf_counter() - t0
 
+        # Windowing
+        t0 = time.perf_counter()
         window = np.hanning(num_steps)
         h_windowed = h_cal * window
+        t_window = time.perf_counter() - t0
+
+        # IFFT (frequency → range domain)
+        t0 = time.perf_counter()
         nfft = num_steps * 4
         range_profile = np.fft.ifft(h_windowed, n=nfft)
         magnitude_db = 20 * np.log10(np.abs(range_profile) + 1e-12)
+        t_ifft = time.perf_counter() - t0
 
+        # Range axis generation and trimming
+        t0 = time.perf_counter()
         max_range = SPEED_OF_LIGHT / (2 * step)
         distances = np.linspace(0, max_range, nfft) - self.range_offset
 
@@ -659,6 +815,7 @@ class SFCWEngine:
 
         h_cal_real = h_cal.real.tolist()
         h_cal_imag = h_cal.imag.tolist()
+        t_finalize = time.perf_counter() - t0
 
         bscan_flag = self._capture_bscan
         if bscan_flag:
