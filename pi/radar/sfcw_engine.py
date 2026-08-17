@@ -55,6 +55,7 @@ class SFCWEngine:
         self._qt_profiles_tx = None
         self._qt_params = None
         self._use_quick_tune = True
+        self._last_rx_timing = None
 
     @property
     def num_steps(self):
@@ -278,7 +279,12 @@ class SFCWEngine:
             time.sleep(0.1)
             result = self._perform_sweep()
             if result is not None and self._callback:
+                print(f"\n[SEND RESULT TO GROUNDSTATION]")
+                t_send = time.perf_counter()
                 self._callback(result)
+                t_send_done = time.perf_counter()
+                print(f"  → Sent complete sweep result to groundstation")
+                print(f"  → Callback time: {(t_send_done - t_send)*1e6:8.2f} µs")
         except Exception as e:
             print(f"[sfcw] Single sweep error: {e}")
             if self._callback:
@@ -501,10 +507,26 @@ class SFCWEngine:
 
 
     def _rx_capture(self, rx1_iq, rx2_iq):
+        """Called by bladeRF driver when new samples arrive from USB.
+
+        This runs in the RX stream thread (not main thread).
+        Timing here would measure: USB transfer complete → Python callback entry.
+        """
+        t_callback_entry = time.perf_counter()
         with self._rx_cond:
+            t_lock_acquired = time.perf_counter()
             self._rx_latest = (rx1_iq, rx2_iq)
             self._rx_seq += 1
+            t_stored = time.perf_counter()
             self._rx_cond.notify_all()
+            t_notified = time.perf_counter()
+        # Store timing for potential inspection (not printed to avoid spam)
+        self._last_rx_timing = {
+            'lock_wait': t_lock_acquired - t_callback_entry,
+            'store_data': t_stored - t_lock_acquired,
+            'notify': t_notified - t_stored,
+            'total': t_notified - t_callback_entry,
+        }
 
     def _perform_sweep(self):
         t_sweep_start = time.perf_counter()
@@ -573,71 +595,140 @@ class SFCWEngine:
             t_retune = time.perf_counter() - t0
             t_retune_total += t_retune
 
-            # 2. Wait for PLL settle after retune
-            t0 = time.perf_counter()
+            # 2. Wait for PLL settle after retune (discard settle_count buffers)
+            settle_times = []
+            t_settle_start = time.perf_counter()
             with self._rx_cond:
                 target_seq = self._rx_seq + settle_count
+                start_seq = self._rx_seq
                 while self._rx_seq < target_seq:
+                    t_wait = time.perf_counter()
                     if not self._rx_cond.wait(timeout=1.0):
                         break
-            t_settle = time.perf_counter() - t0
+                    t_wait_done = time.perf_counter()
+                    settle_times.append((self._rx_seq, t_wait_done - t_wait))
+            t_settle = time.perf_counter() - t_settle_start
             t_settle_total += t_settle
 
             # 3. Capture num_buffers fresh samples
-            t0 = time.perf_counter()
+            capture_times = []
+            t_capture_start = time.perf_counter()
             rx1_bufs = []
             rx2_bufs = []
             with self._rx_cond:
                 last_seq = self._rx_seq
 
-            for _ in range(num_buffers):
+            for buf_idx in range(num_buffers):
+                t_buf_wait = time.perf_counter()
                 with self._rx_cond:
                     while self._rx_seq <= last_seq:
                         if not self._rx_cond.wait(timeout=1.0):
                             break
                     if self._rx_seq > last_seq:
+                        t_buf_received = time.perf_counter()
                         rx1_bufs.append(self._rx_latest[0])
                         rx2_bufs.append(self._rx_latest[1])
+                        t_buf_stored = time.perf_counter()
+                        capture_times.append({
+                            'buf_idx': buf_idx,
+                            'seq': self._rx_seq,
+                            'wait_time': t_buf_received - t_buf_wait,
+                            'store_time': t_buf_stored - t_buf_received,
+                        })
                         last_seq = self._rx_seq
-            t_capture = time.perf_counter() - t0
+            t_capture = time.perf_counter() - t_capture_start
             t_capture_total += t_capture
 
             # 4. IQ demodulation (deinterleave + complex conversion + correlation)
-            t0 = time.perf_counter()
+            demod_times = {}
+            t_demod_start = time.perf_counter()
             captured = len(rx1_bufs)
             if captured > 0:
+                t0 = time.perf_counter()
                 sig_arr = np.array(rx1_bufs, dtype=np.float64)
                 ref_arr = np.array(rx2_bufs, dtype=np.float64)
+                demod_times['array_convert'] = time.perf_counter() - t0
+
+                t0 = time.perf_counter()
                 sig_cplx = (sig_arr[:, 0::2] + 1j * sig_arr[:, 1::2]) * self._ref_tone_scaled
                 ref_cplx = (ref_arr[:, 0::2] + 1j * ref_arr[:, 1::2]) * self._ref_tone_scaled
+                demod_times['iq_demod'] = time.perf_counter() - t0
+
+                t0 = time.perf_counter()
                 h_signal[i] = sig_cplx.mean()
                 h_reference[i] = ref_cplx.mean()
+                demod_times['mean_compute'] = time.perf_counter() - t0
             else:
                 dropped_steps += 1
-            t_demod = time.perf_counter() - t0
+            t_demod = time.perf_counter() - t_demod_start
             t_demod_total += t_demod
 
-            # 5. Progress callback (every 10 steps)
-            t0 = time.perf_counter()
+            # 5. Progress callback (sends to groundstation every 10 steps)
+            t_callback_start = time.perf_counter()
             if self._callback and i % 10 == 0:
-                self._callback({
+                t_json = time.perf_counter()
+                msg = {
                     'type': 'progress',
                     'step': i,
                     'total': num_steps,
                     'freq_mhz': freqs[i] / 1e6,
-                })
-            t_callback = time.perf_counter() - t0
+                }
+                t_json_done = time.perf_counter()
+                self._callback(msg)
+                t_send_done = time.perf_counter()
+                callback_detail = {
+                    'build_json': t_json_done - t_json,
+                    'send_to_groundstation': t_send_done - t_json_done,
+                }
+            else:
+                callback_detail = None
+            t_callback = time.perf_counter() - t_callback_start
             t_callback_total += t_callback
 
-            # Print timing for first step, last step, and every 50 steps
-            if i == 0 or i == num_steps - 1 or i % 50 == 0:
+            # Print detailed timing for first 3 steps, last step, and every 50 steps
+            if i < 3 or i == num_steps - 1 or i % 50 == 0:
                 t_step_total = time.perf_counter() - t_step
-                print(f"  [Step {i:3d}] {f/1e6:7.1f} MHz → "
-                      f"Retune:{t_retune*1e6:6.1f}µs | "
-                      f"Settle:{t_settle*1e6:6.1f}µs | "
-                      f"Capture:{t_capture*1e6:6.1f}µs | "
-                      f"Demod:{t_demod*1e6:5.1f}µs | "
-                      f"Total:{t_step_total*1e6:7.1f}µs")
+                print(f"\n  ══ [Step {i:3d}] Frequency: {f/1e6:7.1f} MHz ══")
+                print(f"     1. Retune TX/RX PLLs")
+                print(f"        └─ Send {'quick-tune' if use_qt else 'full'} retune command to bladeRF")
+                print(f"        └─ Time: {t_retune*1e6:8.2f} µs")
+
+                print(f"     2. Settle wait (discard {settle_count} buffers from bladeRF)")
+                for seq, wait_t in settle_times[:3]:  # Show first 3
+                    print(f"        └─ Buffer seq={seq} received from bladeRF: {wait_t*1e6:7.2f} µs")
+                if len(settle_times) > 3:
+                    print(f"        └─ ... ({len(settle_times)-3} more buffers)")
+                print(f"        └─ Total settle time: {t_settle*1e6:8.2f} µs")
+
+                print(f"     3. Capture {num_buffers} fresh buffer(s)")
+                for ct in capture_times:
+                    print(f"        └─ Buffer {ct['buf_idx']} seq={ct['seq']}:")
+                    print(f"           • Wait for buffer from bladeRF: {ct['wait_time']*1e6:7.2f} µs")
+                    print(f"           • Store buffer in memory:      {ct['store_time']*1e6:7.2f} µs")
+                print(f"        └─ Total capture time: {t_capture*1e6:8.2f} µs")
+
+                if captured > 0:
+                    print(f"     4. IQ Demodulation (process {captured} buffer(s))")
+                    print(f"        └─ Convert to numpy arrays:      {demod_times['array_convert']*1e6:7.2f} µs")
+                    print(f"        └─ Deinterleave I/Q + multiply:  {demod_times['iq_demod']*1e6:7.2f} µs")
+                    print(f"        └─ Compute mean (h_signal/ref):  {demod_times['mean_compute']*1e6:7.2f} µs")
+                    print(f"        └─ Total demod time: {t_demod*1e6:8.2f} µs")
+
+                if callback_detail:
+                    print(f"     5. Progress callback → groundstation")
+                    print(f"        └─ Build JSON packet:            {callback_detail['build_json']*1e6:7.2f} µs")
+                    print(f"        └─ Send to groundstation:        {callback_detail['send_to_groundstation']*1e6:7.2f} µs")
+                    print(f"        └─ Total callback time: {t_callback*1e6:8.2f} µs")
+
+                if self._last_rx_timing and i < 3:
+                    print(f"     [RX Callback Timing] (last sample arrival from bladeRF)")
+                    rt = self._last_rx_timing
+                    print(f"        └─ Lock acquisition:             {rt['lock_wait']*1e6:7.2f} µs")
+                    print(f"        └─ Store RX1/RX2 buffers:        {rt['store_data']*1e6:7.2f} µs")
+                    print(f"        └─ Notify waiting threads:       {rt['notify']*1e6:7.2f} µs")
+                    print(f"        └─ Total callback overhead:      {rt['total']*1e6:7.2f} µs")
+
+                print(f"     ► Total step time: {t_step_total*1e6:8.2f} µs")
 
         print(f"\n[STEP TIMING SUMMARY]")
         print(f"  → Total retune time:    {t_retune_total*1e6:10.1f} µs  ({t_retune_total/num_steps*1e6:6.2f} µs/step avg)")
