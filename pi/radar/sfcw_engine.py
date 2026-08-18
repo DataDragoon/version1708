@@ -647,17 +647,23 @@ class SFCWEngine:
                 t0 = time.perf_counter()
                 sig_arr = np.array(rx1_bufs, dtype=np.float64)
                 ref_arr = np.array(rx2_bufs, dtype=np.float64)
+                input_size = captured * len(rx1_bufs[0])  # num_buffers × samples_per_buffer
                 demod_times['array_convert'] = time.perf_counter() - t0
+                demod_times['input_size'] = input_size
 
                 t0 = time.perf_counter()
                 sig_cplx = (sig_arr[:, 0::2] + 1j * sig_arr[:, 1::2]) * self._ref_tone_scaled
                 ref_cplx = (ref_arr[:, 0::2] + 1j * ref_arr[:, 1::2]) * self._ref_tone_scaled
+                intermediate_size = sig_cplx.size  # Complex array size
                 demod_times['iq_demod'] = time.perf_counter() - t0
+                demod_times['intermediate_size'] = intermediate_size
 
                 t0 = time.perf_counter()
                 h_signal[i] = sig_cplx.mean()
                 h_reference[i] = ref_cplx.mean()
+                output_size = 2  # One complex value each (h_signal, h_reference)
                 demod_times['mean_compute'] = time.perf_counter() - t0
+                demod_times['output_size'] = output_size
             else:
                 dropped_steps += 1
             t_demod = time.perf_counter() - t_demod_start
@@ -710,8 +716,11 @@ class SFCWEngine:
                 if captured > 0:
                     print(f"     4. IQ Demodulation (process {captured} buffer(s))")
                     print(f"        └─ Convert to numpy arrays:      {demod_times['array_convert']*1e6:7.2f} µs")
+                    print(f"           Input: {demod_times['input_size']} samples → Arrays shape ({captured}, {demod_times['input_size']//captured})")
                     print(f"        └─ Deinterleave I/Q + multiply:  {demod_times['iq_demod']*1e6:7.2f} µs")
+                    print(f"           Transform: {demod_times['input_size']} real → {demod_times['intermediate_size']} complex values")
                     print(f"        └─ Compute mean (h_signal/ref):  {demod_times['mean_compute']*1e6:7.2f} µs")
+                    print(f"           Output: {demod_times['intermediate_size']} complex → {demod_times['output_size']} scalar(s)")
                     print(f"        └─ Total demod time: {t_demod*1e6:8.2f} µs")
 
                 if callback_detail:
@@ -887,25 +896,39 @@ class SFCWEngine:
         # IFFT (frequency → range domain)
         t0 = time.perf_counter()
         nfft = num_steps * 4
+        input_size_ifft = num_steps  # Input complex values
+        t_ifft_compute = time.perf_counter()
         range_profile = np.fft.ifft(h_windowed, n=nfft)
+        t_ifft_done = time.perf_counter()
+        output_size_ifft = nfft  # Output complex values (4x upsampled)
+        t_magnitude = time.perf_counter()
         magnitude_db = 20 * np.log10(np.abs(range_profile) + 1e-12)
+        t_magnitude_done = time.perf_counter()
         t_ifft = time.perf_counter() - t0
 
         # Range axis generation and trimming
         t0 = time.perf_counter()
         max_range = SPEED_OF_LIGHT / (2 * step)
         distances = np.linspace(0, max_range, nfft) - self.range_offset
+        t_range_gen = time.perf_counter()
 
+        # Trim to first half (aliasing filter)
         half = nfft // 2
         magnitude_db = magnitude_db[:half]
         distances = distances[:half]
+        t_half_trim = time.perf_counter()
 
+        # Filter negative distances
         valid = distances >= 0
         distances = distances[valid]
         magnitude_db = magnitude_db[valid]
+        valid_count = len(distances)
+        t_valid_filter = time.perf_counter()
 
+        # Convert to Python lists for JSON serialization
         h_cal_real = h_cal.real.tolist()
         h_cal_imag = h_cal.imag.tolist()
+        t_json_prep = time.perf_counter()
         t_finalize = time.perf_counter() - t0
 
         bscan_flag = self._capture_bscan
@@ -914,6 +937,24 @@ class SFCWEngine:
         bscan_bg_flag = self._capture_bscan_bg
         if bscan_bg_flag:
             self._capture_bscan_bg = False
+
+        # Print detailed processing breakdown with data size transformations
+        print(f"\n  [_process_h_cal] Detailed timing breakdown:")
+        if self._background is not None:
+            print(f"     ▸ Background subtraction: {t_bg_subtract*1e6:7.2f} µs")
+            print(f"       (h_cal: {num_steps} complex values)")
+        print(f"     ▸ Phase unwrap & coherence: {t_phase_unwrap*1e6:7.2f} µs")
+        print(f"       (phase analysis on {num_steps} values)")
+        print(f"     ▸ Windowing: {t_window*1e6:7.2f} µs")
+        print(f"       (apply Hanning window to {num_steps} complex values)")
+        print(f"     ▸ IFFT transformation: {t_ifft*1e6:7.2f} µs")
+        print(f"       ├─ IFFT compute ({input_size_ifft} → {output_size_ifft} complex): {(t_ifft_done - t_ifft_compute)*1e6:7.2f} µs")
+        print(f"       └─ Magnitude conversion ({output_size_ifft} complex → real dB): {(t_magnitude_done - t_magnitude)*1e6:7.2f} µs")
+        print(f"     ▸ Range axis & trimming: {t_finalize*1e6:7.2f} µs")
+        print(f"       ├─ Generate range axis ({nfft} distances): {(t_range_gen - t0)*1e6:7.2f} µs")
+        print(f"       ├─ Trim to first half ({nfft} → {half}): {(t_half_trim - t_range_gen)*1e6:7.2f} µs")
+        print(f"       ├─ Filter negative distances ({half} → {valid_count}): {(t_valid_filter - t_half_trim)*1e6:7.2f} µs")
+        print(f"       └─ Convert to Python lists (JSON prep): {(t_json_prep - t_valid_filter)*1e6:7.2f} µs")
 
         return {
             'type': 'range_profile',
