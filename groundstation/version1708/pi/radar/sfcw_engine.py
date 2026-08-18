@@ -534,6 +534,10 @@ class SFCWEngine:
         print("[SWEEP START] Performing SFCW frequency sweep")
         print("="*80)
 
+        # Track data flow rates
+        usb_bytes_total = 0
+        usb_transfer_times = []
+
         t0 = time.perf_counter()
         with self._lock:
             start = self.start_freq
@@ -629,11 +633,19 @@ class SFCWEngine:
                         rx1_bufs.append(self._rx_latest[0])
                         rx2_bufs.append(self._rx_latest[1])
                         t_buf_stored = time.perf_counter()
+
+                        # Track USB data transfer
+                        buf_bytes = len(self._rx_latest[0]) * 2 * 2  # int16 × 2 channels
+                        transfer_time = t_buf_received - t_buf_wait
+                        usb_bytes_total += buf_bytes
+                        usb_transfer_times.append(transfer_time)
+
                         capture_times.append({
                             'buf_idx': buf_idx,
                             'seq': self._rx_seq,
-                            'wait_time': t_buf_received - t_buf_wait,
+                            'wait_time': transfer_time,
                             'store_time': t_buf_stored - t_buf_received,
+                            'usb_rate_mbps': (buf_bytes / transfer_time / 1e6 * 8) if transfer_time > 0 else 0,
                         })
                         last_seq = self._rx_seq
             t_capture = time.perf_counter() - t_capture_start
@@ -715,7 +727,7 @@ class SFCWEngine:
                 print(f"     3. Capture {num_buffers} fresh buffer(s)")
                 for ct in capture_times:
                     print(f"        └─ Buffer {ct['buf_idx']} seq={ct['seq']}:")
-                    print(f"           • Wait for buffer from bladeRF: {ct['wait_time']*1e6:7.2f} µs")
+                    print(f"           • USB transfer from bladeRF:   {ct['wait_time']*1e6:7.2f} µs ({ct['usb_rate_mbps']:.1f} Mbps)")
                     print(f"           • Store buffer in memory:      {ct['store_time']*1e6:7.2f} µs")
                 print(f"        └─ Total capture time: {t_capture*1e6:8.2f} µs")
 
@@ -792,6 +804,27 @@ class SFCWEngine:
         print(f"     Time: {t_process*1e6:8.1f} µs")
 
         t_sweep_total = time.perf_counter() - t_sweep_start
+
+        # Calculate data flow rates
+        usb_avg_rate = (usb_bytes_total / sum(usb_transfer_times) / 1e6) if usb_transfer_times else 0
+        samples_captured = num_steps * num_buffers * 4096  # Total IQ samples
+        sample_rate_actual = samples_captured / t_sweep_total / 1e6
+        result_bytes = len(str(result))  # Approximate JSON size
+
+        print(f"\n[DATA FLOW SUMMARY]")
+        print(f"  USB Transfer (bladeRF → Pi):")
+        print(f"    → Total data:     {usb_bytes_total/1024:.1f} KB ({usb_bytes_total/1024/1024:.2f} MB)")
+        print(f"    → Transfer rate:  {usb_avg_rate:.1f} MB/s ({usb_avg_rate*8:.1f} Mbps)")
+        print(f"    → Samples:        {samples_captured} IQ samples")
+        print(f"    → Sample rate:    {sample_rate_actual:.2f} MS/s effective")
+        print(f"  Processing (Pi):")
+        print(f"    → Input:          {usb_bytes_total/1024:.1f} KB raw")
+        print(f"    → Output:         {result_bytes/1024:.1f} KB JSON")
+        print(f"    → Compression:    {usb_bytes_total/result_bytes:.0f}× reduction")
+        print(f"  To Groundstation:")
+        print(f"    → Payload size:   {result_bytes/1024:.1f} KB")
+        print(f"    → Rate:           {result_bytes/t_sweep_total/1024:.1f} KB/s")
+
         print(f"\n[SWEEP COMPLETE]")
         print(f"  → Total sweep time: {t_sweep_total*1e3:8.2f} ms")
         print(f"  → Time per step:    {t_sweep_total/num_steps*1e6:8.2f} µs")
